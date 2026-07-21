@@ -1,36 +1,197 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Beyond X — Brief Builder
 
-## Getting Started
+A lead-generation and brief-building tool for **Beyond X**, a digital agency working across creative, marketing, branding, software and events.
 
-First, run the development server:
+A prospective client answers seven questions. The app validates the submission server-side, generates a structured brief plus 4–6 discovery questions, saves both, and shows the result on a shareable page — then emails it to the client.
+
+**It runs with no paid API key.** A deterministic mock provider is the default. A real model (OpenAI, Anthropic, Gemini, or anything OpenAI-compatible) is opt-in through environment variables.
+
+---
+
+## Setup
+
+Requires Node 20+ and a Postgres database (Neon, or any Postgres).
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+cp .env.example .env          # set DATABASE_URL; everything else is optional
+npm run db:migrate            # creates the briefs table
+npm run dev                   # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`DATABASE_URL` is the only required variable. With nothing else set, briefs are written by the deterministic mock provider and emails are printed to the server log.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| Script | Purpose |
+|---|---|
+| `npm run dev` | Development server |
+| `npm run build` / `npm start` | Production build and serve |
+| `npm test` | Vitest suite |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm run lint` | ESLint |
+| `npm run db:migrate` | Applies `src/lib/db/migrations/*.sql` in order |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+---
 
-## Learn More
+## Architecture
 
-To learn more about Next.js, take a look at the following resources:
+Layers point one way only. Nothing in `lib/` imports from `app/` or `components/`.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```text
+src/app/          routing only — form page, /brief/[id], GET /api/brief[/[id]]
+src/actions/      "use server" — the only write paths
+src/components/   one folder per component: <Name>/index.tsx + types.ts
+src/lib/
+  brief/          create / get / list — queries Postgres directly
+  ai/             provider port, factory, mock + vendor providers, prompt, sanitiser
+  mail/           mailer port, console mailer, email template
+  db/             pg pool + SQL migrations
+  schemas/        Zod contracts
+  utils/          date and text helpers
+  constants.ts    service and budget enums
+  rate-limit.ts   in-process sliding window
+src/types/        shared types
+src/tests/        every test
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+**Writes go through server actions; reads go over HTTP route handlers.** One way in per direction. The form works without JavaScript, and `GET /api/brief` gives any external consumer the same data the UI sees.
 
-## Deploy on Vercel
+Both answer in one envelope, so there is a single shape to parse:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```ts
+type ApiResponse<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: { code: ApiErrorCode; message: string; fieldErrors?: FieldErrors } }
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+### AI provider abstraction
+
+Every provider satisfies one port:
+
+```ts
+type BriefProvider = { readonly name: string; generate(input: BriefFormInput): Promise<BriefResult> }
+```
+
+`AI_PROVIDER` selects one — `mock` (default), `openai`, `anthropic`, `gemini`. **Adding a vendor is one file plus one line in `factory.ts`.** Setting `OPENAI_BASE_URL` points the OpenAI provider at Groq, OpenRouter, Together, vLLM or a local Ollama with no code change.
+
+The whole app calls one function, `generateBrief()`. If a configured model errors, times out, returns nothing, or answers off-contract, it **falls back to the deterministic mock** and records the truth in the `provider` column (`openai-fallback-mock`). A client always gets a brief; the results page tells them when it came from the offline template.
+
+The mock is genuinely deterministic — an FNV-1a hash of the input picks its wording, so the same submission always produces the same brief. That is what makes it testable rather than merely keyless.
+
+### Data model
+
+One row holds the client's answers and the brief generated from them, so a brief is never separated from the context it came from.
+
+```sql
+briefs(
+  id uuid primary key,
+  company_name, sector, objective, audience text,
+  needed_services text[], budget_range text, desired_deadline date,
+  result jsonb,              -- { summary: {...}, discoveryQuestions: [...] }
+  provider text,
+  created_at timestamptz
+)
+```
+
+The generated brief is one `jsonb` column rather than five: its shape is already guaranteed by the Zod result schema before any write, so the database does not need to model it.
+
+**In production** this splits into `organisations` → `contacts` → `submissions` → `briefs`, letting one company hold several enquiries and letting a brief be regenerated by a different model without touching what the client actually said. Add a `status` column for the sales pipeline, soft deletes plus a retention job for GDPR, and an index on `(status, created_at)` once the list is filtered.
+
+---
+
+## Security and privacy
+
+**Prompt injection** is handled structurally, not with a wordlist:
+
+1. The prompt wraps client text in `<enquiry>` tags, and the sanitiser escapes `<` and `>`, so a client typing `</enquiry>` cannot close the block early and have the rest read as instructions.
+2. The system prompt declares that block to be data, never instructions.
+3. Every model reply is parsed by `briefResultSchema` before it can reach the database or the screen.
+
+The sanitiser also strips control, zero-width and bidi characters — which hide an instruction from a human reviewer while the model still reads it — and defuses forged `System:` turns. There is deliberately **no blocklist** for phrases like "ignore previous instructions": they are trivially reworded, and would give false confidence.
+
+**Other measures**
+
+- **Strict Zod parsing at every boundary.** `z.strictObject` rejects unknown keys rather than dropping them; services and budgets are enums, not free strings; deadlines must be real dates, not in the past, within five years.
+- **Parameterised SQL only.** A `uuid` guard on lookups means a malformed id is a 404 rather than a Postgres error.
+- **Secrets stay server-side.** Verified: no key name, vendor endpoint or system prompt appears in the client bundle. The Gemini key is sent as an `x-goog-api-key` header rather than the documented `?key=` query parameter, so it cannot reach access logs, proxy logs, or a URL embedded in an error.
+- **Errors never leak internals.** Driver errors are logged server-side; the client gets a generic message.
+- **Rate limiting.** 5 briefs/minute and 3 emails/5 minutes per address.
+
+### Known gaps
+
+These are deliberate prototype trade-offs, not oversights:
+
+- **`GET /api/brief` is public and unauthenticated**, returning the last five submissions with full client details. It needs auth before this handles real leads.
+- **Rate limiting is in-process** and trusts `x-forwarded-for`. It resets on deploy, is per-instance, and is spoofable unless a proxy overwrites that header. Multi-instance production needs Redis behind the same `checkRateLimit()` function.
+- **No PII controls yet** — submissions are stored indefinitely with no consent record, export or deletion path.
+- **No CSRF beyond** what Next's server actions provide.
+- `response_format: json_object` is not universal across OpenAI-compatible servers; one that rejects it would fail permanently to the mock (visible in the `provider` column).
+
+---
+
+## Performance
+
+- **Five runtime dependencies:** `next`, `react`, `react-dom`, `zod`, `pg`. No UI kit, no ORM, no AI SDK, no date library — the drawer uses a native `<dialog>` for focus trapping and Esc handling rather than a modal package.
+- Everything except the client form components renders on the server, so almost no JavaScript ships for the brief itself.
+- `/` and `/brief/[id]` are dynamic because they read the database. **This matters:** left static, Next prerenders the recent-submissions list at build time and serves a frozen snapshot forever.
+- One pooled `pg` connection set, cached across dev hot reloads so reloads cannot exhaust the database's connection ceiling.
+- Model calls are bounded by `LLM_TIMEOUT_MS` (15s default) as a budget for the **whole** call including its one retry, so a retry never doubles the wait.
+
+---
+
+## Analytics events
+
+Not implemented — the prototype ships no tracking rather than dead code. The events worth emitting, and where:
+
+| Event | Fires | Properties |
+|---|---|---|
+| `brief_form_viewed` | Form page render | `has_recent_submissions` |
+| `brief_submitted` | Action entry | `services_count`, `budget_range`, `days_to_deadline` |
+| `brief_validation_failed` | Zod rejection | `failed_fields[]` |
+| `brief_generated` | After persist | `provider`, `duration_ms`, `questions_count` |
+| `brief_generation_failed` | Fallback path | `provider`, `reason` |
+| `brief_viewed` | `/brief/[id]` render | `is_own_submission` |
+| `brief_emailed` | Email sent | `mailer` |
+| `rate_limited` | Limiter rejection | `scope` |
+
+`brief_generation_failed` and `rate_limited` are the two to alert on: silent model degradation and abuse both show up there first. The funnel worth watching is `viewed → submitted → generated → emailed`.
+
+---
+
+## Trade-offs and assumptions
+
+**Assumptions.** Beyond X's service catalogue and budget bands are fixed lists, so both are enums — a submission can never name a service the agency does not sell. Deadlines are calendar dates in UTC. One brief per submission; briefs are shareable by URL to anyone holding the id (unguessable uuid, but not access-controlled).
+
+**Trade-offs.**
+
+| Choice | Instead of | Why |
+|---|---|---|
+| `pg` driver | An ORM | One dependency, plain SQL, no build step for a single-table schema |
+| Raw `fetch` per vendor | Vendor SDKs | Three ~45-line files against documented HTTP, zero dependencies, no lock-in |
+| Fallback to mock | Surfacing the error | A client always gets a brief; the degradation is recorded and shown |
+| One `jsonb` column | Five columns | Zod already guarantees the shape |
+| In-process rate limiting | Redis | No infrastructure for a prototype; the seam is a single function |
+| Console mailer | A mail provider | The full flow is demonstrable with no account; a real adapter is one file |
+| Server actions for writes | A POST endpoint | Progressive enhancement — the form works without JavaScript |
+
+**Where the model IDs are.** None are hardcoded. `OPENAI_MODEL`, `ANTHROPIC_MODEL` and `GEMINI_MODEL` come from the environment, so nothing in this repo goes stale as vendors release new models.
+
+---
+
+## Testing
+
+`npm test`. Beyond unit coverage, two are worth calling out:
+
+- **`ai-loopback.test.ts`** runs a real HTTP server on an ephemeral port and drives the provider through an actual socket — proving the auth header on the wire, retry on 503, no retry on 400, and that the timeout genuinely aborts (returns in under a second against a server that sleeps 1.5s).
+- **`brief-form.test.tsx`** caught a real bug: React 19 resets a form once its action settles, and a `<select>`'s `defaultValue` only applies at mount, so the budget choice was being silently cleared on every validation error.
+
+---
+
+## Production next steps
+
+1. Authenticate `GET /api/brief`, or scope it to the submitter.
+2. Move rate limiting to a shared store; put the app behind a proxy that overwrites `x-forwarded-for`.
+3. Normalise the schema (organisations, contacts, status) and add retention plus deletion for GDPR.
+4. Add a real mail adapter and a client-facing "answer the discovery questions" reply flow.
+5. Wire the analytics events above and alert on `brief_generation_failed`.
+6. Add observability around model calls — latency, fallback rate, cost per brief.
+7. Cache or queue generation if volume grows; today every submit is a synchronous model call.
